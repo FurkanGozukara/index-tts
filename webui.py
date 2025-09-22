@@ -7,13 +7,15 @@ import time
 import glob
 import platform
 import subprocess
+import tempfile
+import shutil
 
 import warnings
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", category=UserWarning)
 
-import pandas as pd
+# pandas removed - not needed, using native list format instead
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(current_dir)
@@ -75,6 +77,7 @@ EMO_CHOICES_ALL = ["Same as speaker voice",
 
 os.makedirs("outputs/tasks",exist_ok=True)
 os.makedirs("prompts",exist_ok=True)
+os.makedirs("outputs/used_audios",exist_ok=True)
 
 MAX_LENGTH_TO_USE_SPEED = 70
 
@@ -86,6 +89,22 @@ except ImportError:
     MP3_AVAILABLE = False
     print("Warning: pydub not installed. MP3 export will not be available.")
     print("To enable MP3 export, install pydub: pip install pydub")
+
+# Check if FFmpeg is available
+def check_ffmpeg():
+    try:
+        result = subprocess.run(['ffmpeg', '-version'],
+                              stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE,
+                              text=True)
+        return result.returncode == 0
+    except FileNotFoundError:
+        return False
+
+FFMPEG_AVAILABLE = check_ffmpeg()
+if not FFMPEG_AVAILABLE:
+    print("Warning: FFmpeg not found in PATH. Video/audio processing will not work.")
+    print("Please install FFmpeg: https://ffmpeg.org/download.html")
 
 def get_next_file_number(output_dir="outputs", target_folder=None, prefix=""):
     """Get the next available file number in sequence."""
@@ -171,7 +190,160 @@ def convert_wav_to_mp3(wav_path, mp3_path, bitrate="256k"):
         print(f"Error converting to MP3: {e}")
         return wav_path
 
-def gen_single(emo_control_method,prompt, text,
+def extract_audio_from_media(media_path, output_path=None, sample_rate=24000):
+    """Extract audio from video/audio file and convert to acceptable format using FFmpeg."""
+    if output_path is None:
+        output_path = tempfile.mktemp(suffix=".wav")
+
+    try:
+        # Use FFmpeg subprocess directly for cross-platform compatibility
+        cmd = [
+            'ffmpeg', '-i', media_path,
+            '-ar', str(sample_rate),
+            '-ac', '1',  # mono
+            '-acodec', 'pcm_s16le',
+            '-f', 'wav',
+            output_path,
+            '-y',  # overwrite output
+            '-loglevel', 'error'  # only show errors
+        ]
+
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+        if result.returncode != 0:
+            print(f"FFmpeg error: {result.stderr}")
+            return None
+
+        if os.path.exists(output_path):
+            return output_path
+        else:
+            return None
+
+    except FileNotFoundError:
+        print("Error: FFmpeg not found. Please ensure FFmpeg is installed and in PATH.")
+        return None
+    except Exception as e:
+        print(f"Error extracting audio: {e}")
+        return None
+
+def extract_time_ranges(audio_path, time_ranges_str, sample_rate=24000):
+    """Extract and merge audio segments based on time ranges using FFmpeg.
+    Time ranges format: '1:3; 3:7; 11:15'
+    """
+    try:
+        # Parse time ranges
+        segments = []
+        for range_str in time_ranges_str.split(';'):
+            range_str = range_str.strip()
+            if ':' in range_str:
+                parts = range_str.split(':')
+                if len(parts) == 2:
+                    start, end = parts
+                    try:
+                        start_sec = float(start.strip())
+                        end_sec = float(end.strip())
+                        duration = end_sec - start_sec
+                        if duration > 0:
+                            segments.append((start_sec, duration))
+                    except ValueError:
+                        print(f"Invalid time range: {range_str}")
+                        continue
+
+        if not segments:
+            return None
+
+        # Create a temporary directory for segment files
+        temp_dir = tempfile.mkdtemp()
+        segment_files = []
+
+        try:
+            # Extract each segment using FFmpeg
+            for i, (start, duration) in enumerate(segments):
+                segment_file = os.path.join(temp_dir, f"segment_{i:03d}.wav")
+
+                cmd = [
+                    'ffmpeg', '-i', audio_path,
+                    '-ss', str(start),  # start time
+                    '-t', str(duration),  # duration
+                    '-ar', str(sample_rate),
+                    '-ac', '1',  # mono
+                    '-acodec', 'pcm_s16le',
+                    '-f', 'wav',
+                    segment_file,
+                    '-y',
+                    '-loglevel', 'error'
+                ]
+
+                result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+                if result.returncode == 0 and os.path.exists(segment_file):
+                    segment_files.append(segment_file)
+                else:
+                    print(f"Failed to extract segment {start}-{start+duration}: {result.stderr}")
+
+            if not segment_files:
+                return None
+
+            # Merge all segments using FFmpeg concat
+            output_path = tempfile.mktemp(suffix=".wav")
+
+            if len(segment_files) == 1:
+                # If only one segment, just copy it
+                shutil.copy2(segment_files[0], output_path)
+            else:
+                # Create a concat file list
+                concat_file = os.path.join(temp_dir, "concat_list.txt")
+                with open(concat_file, 'w') as f:
+                    for seg_file in segment_files:
+                        # Use forward slashes for FFmpeg compatibility
+                        seg_path = seg_file.replace(os.sep, '/')
+                        f.write(f"file '{seg_path}'\n")
+
+                # Concatenate using FFmpeg
+                cmd = [
+                    'ffmpeg', '-f', 'concat',
+                    '-safe', '0',
+                    '-i', concat_file,
+                    '-ar', str(sample_rate),
+                    '-ac', '1',
+                    '-acodec', 'pcm_s16le',
+                    '-f', 'wav',
+                    output_path,
+                    '-y',
+                    '-loglevel', 'error'
+                ]
+
+                result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+                if result.returncode != 0:
+                    print(f"Failed to merge segments: {result.stderr}")
+                    return None
+
+            return output_path if os.path.exists(output_path) else None
+
+        finally:
+            # Clean up temporary files
+            for seg_file in segment_files:
+                if os.path.exists(seg_file):
+                    os.remove(seg_file)
+            if os.path.exists(temp_dir):
+                try:
+                    shutil.rmtree(temp_dir)
+                except:
+                    pass
+
+    except Exception as e:
+        print(f"Error extracting time ranges: {e}")
+        return None
+
+def load_audio_from_path(audio_path):
+    """Load audio from a file path."""
+    if os.path.exists(audio_path):
+        return audio_path
+    else:
+        return None
+
+def gen_single(emo_control_method,prompt, text, save_used_audio, output_filename,
                emo_ref_path, emo_weight,
                vec1, vec2, vec3, vec4, vec5, vec6, vec7, vec8,
                emo_text,emo_random,
@@ -211,8 +383,8 @@ def gen_single(emo_control_method,prompt, text,
                emo_bias_surprise,
                emo_bias_calm,
                progress=gr.Progress()):
-    # Generate output path with sequential numbering
-    temp_wav_path = generate_output_path(save_as_mp3=False)  # Always generate WAV first
+    # Generate output path with sequential numbering or use custom filename
+    temp_wav_path = generate_output_path(filename=output_filename, save_as_mp3=False)  # Always generate WAV first
     output_path = temp_wav_path
     # set gradio progress
     tts.gr_progress = progress
@@ -289,6 +461,17 @@ def gen_single(emo_control_method,prompt, text,
                        cfm_cache_length=int(cfm_cache_length),
                        **kwargs)
 
+    # Save used audio if requested
+    if save_used_audio and prompt:
+        try:
+            # Extract base filename from output path
+            base_name = os.path.basename(output).rsplit('.', 1)[0]
+            used_audio_path = os.path.join("outputs/used_audios", f"{base_name}_reference.wav")
+            shutil.copy2(prompt, used_audio_path)
+            print(f"Saved used reference audio to: {used_audio_path}")
+        except Exception as e:
+            print(f"Error saving used audio: {e}")
+
     # Convert to MP3 if requested
     if save_as_mp3 and MP3_AVAILABLE:
         mp3_path = output.replace('.wav', '.mp3')
@@ -310,16 +493,44 @@ with gr.Blocks(title="SECourses IndexTTS2 Premium App", theme=theme) as demo:
     with gr.Tab("Audio Generation"):
         with gr.Row():
             os.makedirs("prompts",exist_ok=True)
-            prompt_audio = gr.Audio(
-                label="Speaker Reference Audio (3-90 seconds)",
-                key="prompt_audio",
-                sources=["upload","microphone"],
-                type="filepath"
-            )
-            prompt_list = os.listdir("prompts")
-            default = ''
-            if prompt_list:
-                default = prompt_list[0]
+
+            # Left column for reference audio
+            with gr.Column():
+                # Video/Audio upload panel (initially visible)
+                with gr.Group(visible=True) as media_upload_group:
+                    media_upload = gr.File(
+                        label="Upload Video/Audio File",
+                        file_count="single",
+                        file_types=[".mp4", ".avi", ".mov", ".mkv", ".webm", ".flv", ".wmv",
+                                    ".mp3", ".wav", ".flac", ".ogg", ".m4a", ".wma", ".aac", ".opus"],
+                        type="filepath"
+                    )
+
+                    # Time range extraction section
+                    with gr.Column():
+                        time_ranges_input = gr.Textbox(
+                            label="Extract Audio Segments (optional)",
+                            placeholder="e.g., 1:3; 3:7; 11:15 (extracts and merges segments from 1-3s, 3-7s, 11-15s)",
+                            value="",
+                            info="Enter time ranges to extract specific parts of the audio"
+                        )
+                        extract_button = gr.Button("Extract and Use Audio", variant="secondary")
+
+                # Speaker reference audio (initially hidden, shown after upload)
+                prompt_audio = gr.Audio(
+                    label="Speaker Reference Audio (3-90 seconds)",
+                    key="prompt_audio",
+                    sources=["upload","microphone"],
+                    type="filepath",
+                    visible=False
+                )
+
+                prompt_list = os.listdir("prompts")
+                default = ''
+                if prompt_list:
+                    default = prompt_list[0]
+
+            # Middle column for text input
             with gr.Column():
                 input_text_single = gr.TextArea(
                     label="Text to Synthesize",
@@ -330,11 +541,44 @@ with gr.Blocks(title="SECourses IndexTTS2 Premium App", theme=theme) as demo:
                 with gr.Row():
                     gen_button = gr.Button("Generate Speech", key="gen_button", interactive=True, variant="primary")
                     open_outputs_button = gr.Button("📁 Open Outputs Folder", key="open_outputs_button")
-            output_audio = gr.Audio(
-                label="Generated Result (click to play/download)",
-                visible=True,
-                key="output_audio"
-            )
+
+                # Output filename and save used audio options
+                with gr.Row():
+                    output_filename = gr.Textbox(
+                        label="Output Filename (optional)",
+                        placeholder="Leave empty for auto-numbering (e.g., 0001.wav)",
+                        value=""
+                    )
+                    save_used_audio = gr.Checkbox(
+                        label="Save Used Reference Audio",
+                        value=False,
+                        info="Save reference audio to outputs/used_audios"
+                    )
+
+            # Right column for output and load from path
+            with gr.Column():
+                output_audio = gr.Audio(
+                    label="Generated Result (click to play/download)",
+                    visible=True,
+                    key="output_audio"
+                )
+
+                # Load audio from path section
+                with gr.Group():
+                    gr.Markdown("### Load Audio from Path")
+                    with gr.Row():
+                        audio_path_input = gr.Textbox(
+                            label="Audio File Path",
+                            placeholder="Enter full path to audio file",
+                            value=""
+                        )
+                        load_audio_button = gr.Button("Load Audio", variant="secondary")
+                    load_status = gr.Textbox(
+                        label="Status",
+                        value="",
+                        interactive=False,
+                        visible=False
+                    )
 
         with gr.Accordion("Function Settings"):
             # 情感控制选项部分 - now showing ALL options including experimental
@@ -674,6 +918,103 @@ with gr.Blocks(title="SECourses IndexTTS2 Premium App", theme=theme) as demo:
                        emo_bias_joy, emo_bias_anger, emo_bias_sad, emo_bias_fear,
                        emo_bias_disgust, emo_bias_depression, emo_bias_surprise, emo_bias_calm]
 
+    def process_media_upload(media_file, time_ranges):
+        """Process uploaded media file and extract audio."""
+        if media_file is None:
+            return gr.update(visible=True), gr.update(visible=False), gr.update(value=None)
+
+        try:
+            # Extract audio from media file
+            temp_audio = tempfile.mktemp(suffix=".wav")
+            extracted_audio = extract_audio_from_media(media_file, temp_audio)
+
+            if not extracted_audio:
+                return gr.update(visible=True), gr.update(visible=False), gr.update(value=None)
+
+            # If time ranges specified, extract and merge segments
+            if time_ranges and time_ranges.strip():
+                segments_audio = extract_time_ranges(extracted_audio, time_ranges)
+                if segments_audio:
+                    os.remove(extracted_audio)
+                    extracted_audio = segments_audio
+
+            # Hide upload panel, show audio panel with extracted audio
+            return (
+                gr.update(visible=False),  # Hide media upload
+                gr.update(visible=True, value=extracted_audio),  # Show and update prompt_audio
+                gr.update(value=extracted_audio)  # Return path
+            )
+        except Exception as e:
+            print(f"Error processing media: {e}")
+            return gr.update(visible=True), gr.update(visible=False), gr.update(value=None)
+
+    def extract_audio_segments(media_file, time_ranges):
+        """Extract specific time segments from uploaded media."""
+        if media_file is None:
+            return gr.update(), gr.update(), gr.update()
+
+        try:
+            # First extract full audio
+            temp_audio = tempfile.mktemp(suffix=".wav")
+            extracted_audio = extract_audio_from_media(media_file, temp_audio)
+
+            if not extracted_audio:
+                return gr.update(), gr.update(), gr.update()
+
+            # Extract and merge segments if specified
+            if time_ranges and time_ranges.strip():
+                segments_audio = extract_time_ranges(extracted_audio, time_ranges)
+                if segments_audio:
+                    os.remove(extracted_audio)
+                    extracted_audio = segments_audio
+
+            # Update audio component
+            return (
+                gr.update(visible=False),  # Hide upload panel
+                gr.update(visible=True, value=extracted_audio),  # Update audio
+                gr.update(value=extracted_audio)  # Return path
+            )
+        except Exception as e:
+            print(f"Error extracting segments: {e}")
+            return gr.update(), gr.update(), gr.update()
+
+    def clear_reference_audio():
+        """Clear reference audio and show upload panel again."""
+        return gr.update(visible=True), gr.update(visible=False, value=None)
+
+    def load_audio_from_path_ui(audio_path):
+        """Load audio from the specified file path."""
+        if not audio_path:
+            return gr.update(value=None), gr.update(value="Please enter a file path", visible=True)
+
+        audio_path = audio_path.strip()
+        if not os.path.exists(audio_path):
+            return gr.update(value=None), gr.update(value=f"File not found: {audio_path}", visible=True)
+
+        try:
+            # Convert to acceptable format if needed
+            temp_audio = tempfile.mktemp(suffix=".wav")
+            extracted_audio = extract_audio_from_media(audio_path, temp_audio)
+
+            if extracted_audio:
+                return (
+                    gr.update(visible=False),  # Hide upload panel
+                    gr.update(visible=True, value=extracted_audio),  # Update prompt audio
+                    gr.update(value="Audio loaded successfully!", visible=True)  # Status
+                )
+            else:
+                return (
+                    gr.update(),
+                    gr.update(),
+                    gr.update(value="Failed to load audio file", visible=True)
+                )
+        except Exception as e:
+            return (
+                gr.update(),
+                gr.update(),
+                gr.update(value=f"Error: {str(e)}", visible=True)
+            )
+
     def on_input_text_change(text, max_text_tokens_per_segment):
         if text and len(text) > 0:
             # Ensure max_text_tokens_per_segment is within valid range
@@ -701,9 +1042,10 @@ with gr.Blocks(title="SECourses IndexTTS2 Premium App", theme=theme) as demo:
                 segments_preview: gr.update(value=data, visible=True, type="array"),
             }
         else:
-            df = pd.DataFrame([], columns=["Index", "Segment Content", "Token Count"])
+            # Return empty data with headers
+            empty_data = []
             return {
-                segments_preview: gr.update(value=df),
+                segments_preview: gr.update(value=empty_data, visible=True),
             }
 
     def on_method_change(emo_control_method):
@@ -762,8 +1104,32 @@ with gr.Blocks(title="SECourses IndexTTS2 Premium App", theme=theme) as demo:
                          inputs=[],
                          outputs=[gen_button])
 
+    # New UI callbacks
+    media_upload.change(
+        process_media_upload,
+        inputs=[media_upload, time_ranges_input],
+        outputs=[media_upload_group, prompt_audio, prompt_audio]
+    )
+
+    extract_button.click(
+        extract_audio_segments,
+        inputs=[media_upload, time_ranges_input],
+        outputs=[media_upload_group, prompt_audio, prompt_audio]
+    )
+
+    prompt_audio.clear(
+        clear_reference_audio,
+        outputs=[media_upload_group, prompt_audio]
+    )
+
+    load_audio_button.click(
+        load_audio_from_path_ui,
+        inputs=[audio_path_input],
+        outputs=[media_upload_group, prompt_audio, load_status]
+    )
+
     gen_button.click(gen_single,
-                     inputs=[emo_control_method,prompt_audio, input_text_single, emo_upload, emo_weight,
+                     inputs=[emo_control_method,prompt_audio, input_text_single, save_used_audio, output_filename, emo_upload, emo_weight,
                             vec1, vec2, vec3, vec4, vec5, vec6, vec7, vec8,
                              emo_text,emo_random,
                              max_text_tokens_per_segment,

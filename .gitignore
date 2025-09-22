@@ -17,6 +17,7 @@ conda_env*/
 /build/
 /dist/
 *.egg-info/
+nul
 .pypirc
 .claude
 # Operating System Junk.
