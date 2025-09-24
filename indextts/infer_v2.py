@@ -487,6 +487,7 @@ class IndexTTS2:
               autoregressive_batch_size=1, max_emotion_sum=0.8,
               latent_multiplier=1.72, max_consecutive_silence=0,
               semantic_layer=17, cfm_cache_length=8192,
+              reset_beam_cache_per_segment=False,
               **generation_kwargs):
         # Load models on first use
         if not self.models_loaded:
@@ -732,6 +733,22 @@ class IndexTTS2:
                         max_generate_length=max_mel_tokens,
                         **generation_kwargs
                     )
+
+                    # Optionally reset generation cache to prevent VRAM accumulation across segments
+                    if reset_beam_cache_per_segment:
+                        try:
+                            inf = self.gpt.inference_model
+                            if hasattr(inf, "_cache") and inf._cache is not None:
+                                # Reset HF dynamic cache
+                                inf._cache.reset()
+                            # Also drop any stored mel embeddings
+                            if hasattr(inf, "cached_mel_emb"):
+                                inf.cached_mel_emb = None
+                            # Free CUDA cache to reclaim fragmented memory
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
+                        except Exception as _:
+                            pass
 
                 gpt_gen_time += time.perf_counter() - m_start_time
                 if not has_warned and (codes[:, -1] != self.stop_mel_token).any():

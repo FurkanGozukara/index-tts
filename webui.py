@@ -371,6 +371,7 @@ def gen_single(emo_control_method,prompt, text, save_used_audio, output_filename
                repetition_penalty,
                max_mel_tokens,
                low_memory_mode,
+               prevent_vram_accumulation,
                # Model params (semantic layer, cache, emotion biases)
                semantic_layer,
                cfm_cache_length,
@@ -459,6 +460,7 @@ def gen_single(emo_control_method,prompt, text, save_used_audio, output_filename
                        max_consecutive_silence=int(max_consecutive_silence),
                        semantic_layer=int(semantic_layer),
                        cfm_cache_length=int(cfm_cache_length),
+                       reset_beam_cache_per_segment=bool(prevent_vram_accumulation),
                        **kwargs)
 
     # Save used audio if requested
@@ -488,7 +490,7 @@ theme = gr.themes.Soft()
 theme.font = [gr.themes.GoogleFont("Inter"), "Tahoma", "ui-sans-serif", "system-ui", "sans-serif"]
 with gr.Blocks(title="SECourses IndexTTS2 Premium App", theme=theme) as demo:
     mutex = threading.Lock()
-    gr.Markdown("## SECourses Index TTS2 Premium App V1 : https://www.patreon.com/posts/139297407")
+    gr.Markdown("## SECourses Index TTS2 Premium App V2 : https://www.patreon.com/posts/139297407")
 
     with gr.Tab("Audio Generation"):
         with gr.Row():
@@ -725,6 +727,11 @@ with gr.Blocks(title="SECourses IndexTTS2 Premium App", theme=theme) as demo:
                     value=False,
                     info="Enable low memory mode for systems with limited GPU memory (inference will be slower)"
                 )
+                prevent_vram_accumulation = gr.Checkbox(
+                    label="Prevent VRAM Accumulation",
+                    value=False,
+                    info="Reset beam search cache after each segment. Helps avoid VRAM growth at higher beams (e.g., 8). Slight performance impact."
+                )
 
         with gr.Accordion("Preview Sentence Segmentation Results", open=True) as segments_settings:
             segments_preview = gr.Dataframe(
@@ -904,7 +911,7 @@ with gr.Blocks(title="SECourses IndexTTS2 Premium App", theme=theme) as demo:
         advanced_params = [
             do_sample, top_p, top_k, temperature,
             length_penalty, num_beams, repetition_penalty, max_mel_tokens,
-            low_memory_mode,
+            low_memory_mode, prevent_vram_accumulation,
         ]
 
         expert_params = [
